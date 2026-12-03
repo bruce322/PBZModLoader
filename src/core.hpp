@@ -312,6 +312,32 @@ ImageSection queryImageRegion(U64 base,size_t offset) {
     if(!imageRegionAt(base,offset,part)) throw std::runtime_error("Cannot query image region");
     return part;
 }
+// Read the PE entry point without trusting SizeOfImage or assuming the
+// headers occupy one readable page. Runs under the loader lock: no logging,
+// throwing or allocation.
+bool readImageEntryPoint(U64 base,DWORD& rva) noexcept {
+    auto read=[&](size_t offset,void* dest,size_t length) noexcept {
+        auto out=(unsigned char*)dest;
+        while(length) {
+            ImageSection part{};
+            if(!imageRegionAt(base,offset,part) || !part.size || !(part.flags&IMAGE_SCN_MEM_READ)) return false;
+            const size_t count=std::min(length,part.size);
+            std::memcpy(out,(const void*)(UINT_PTR)(base+offset),count);
+            out+=count; offset+=count; length-=count;
+        }
+        return true;
+    };
+    IMAGE_DOS_HEADER dos{};
+    if(!read(0,&dos,sizeof(dos))) return false;
+    if(dos.e_magic!=IMAGE_DOS_SIGNATURE || dos.e_lfanew<=0 || dos.e_lfanew>0x100000) return false;
+    IMAGE_NT_HEADERS64 nt{};
+    if(!read((size_t)dos.e_lfanew,&nt,sizeof(nt))) return false;
+    if(nt.Signature!=IMAGE_NT_SIGNATURE || nt.FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
+       nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+       nt.FileHeader.SizeOfOptionalHeader!=sizeof(IMAGE_OPTIONAL_HEADER64)) return false;
+    rva=nt.OptionalHeader.AddressOfEntryPoint;
+    return true;
+}
 struct ImageSizeInfo {
     DWORD declared,alignment;
     size_t headerEnd;

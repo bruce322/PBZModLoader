@@ -76,6 +76,15 @@ void testImageFallback() {
     nt->OptionalHeader.SizeOfImage=DWORD(8*page);
     assert(!imageSizeIssue((U64)(UINT_PTR)base,readImageSize((U64)(UINT_PTR)base)));
     assert(snapshotImage(process,(U64)(UINT_PTR)base).sections.size()==4);
+    nt->OptionalHeader.AddressOfEntryPoint=DWORD(page);
+    DWORD entryRva=0;
+    assert(readImageEntryPoint((U64)(UINT_PTR)base,entryRva) && entryRva==page);
+    nt->Signature=0;
+    assert(!readImageEntryPoint((U64)(UINT_PTR)base,entryRva));
+    nt->Signature=IMAGE_NT_SIGNATURE;
+    dos->e_lfanew=LONG(2*page);
+    assert(!readImageEntryPoint((U64)(UINT_PTR)base,entryRva));
+    dos->e_lfanew=0x80;
     auto reject=[&] { try { snapshotImage(process,(U64)(UINT_PTR)base); } catch(const std::runtime_error&) { return; } assert(false); };
     nt->Signature=0; reject(); nt->Signature=IMAGE_NT_SIGNATURE;
     nt->FileHeader.Machine=IMAGE_FILE_MACHINE_I386; reject(); nt->FileHeader.Machine=IMAGE_FILE_MACHINE_AMD64;

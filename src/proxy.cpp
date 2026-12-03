@@ -348,11 +348,9 @@ __attribute__((noinline)) static void armEntry(HMODULE module) noexcept {
     // Keep the first handle until process exit; never wait under loader lock.
     // No platform path assumptions. Unsupported wrappers fail signature validation.
     auto base=(unsigned char*)GetModuleHandleW(nullptr);
-    auto dos=(IMAGE_DOS_HEADER*)base;
-    if(dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<=0 || dos->e_lfanew>0x100000) return;
-    auto nt=(IMAGE_NT_HEADERS64*)(base+dos->e_lfanew);
-    if(nt->Signature!=IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
-    DWORD rva=nt->OptionalHeader.AddressOfEntryPoint;
+    if(!base) return;
+    DWORD rva=0;
+    if(!readImageEntryPoint((U64)(UINT_PTR)base,rva)) return;
     if(!validImageEntry((U64)base,rva,sizeof(entryBytes))) return;
     void* entry=base+rva; DWORD old,unused;
     if(!VirtualProtect(entry,sizeof(entryBytes),PAGE_EXECUTE_READWRITE,&old)) return;
