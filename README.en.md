@@ -26,6 +26,10 @@ Install Node.js and npm on your development machine, then run `npm ci`, `npm run
 
 This repository contains loader source code, runtime file templates, the SDK, and development tools. Players should download an installation package from the release page above. Locally built player packages are placed in `releases/`; only runtime files belong in the game installation directory.
 
+## 1.0.8: malformed PE image fallback
+
+When the game EXE's `SizeOfImage` or section table is malformed, the loader no longer refuses to start: it derives the real mapped range from `VirtualQuery` and `AllocationBase`, builds the zero-copy view from live memory pages, and validates the entry with `VirtualQuery` instead of `SizeOfImage`. The fallback reason is written to `loader.log` (`image scan fallback: ...`). Invalid PE signatures/architecture still fail closed; a normal image logs `SizeOfImage + VirtualQuery` and does not fall back.
+
 ## 1.0.7: hot reload fix and diagnostics
 
 Fixed `[Loader] HotReload=1` never taking effect (the value parser accepted only 0, so Alt+F5 hot reload stayed disabled). An invalid `LogMode` now logs a warning and falls back to `full`. Failed MODs blocked during reload are matched case-insensitively by MOD ID. Reload status lines recompute readiness immediately instead of briefly reusing stale results.
@@ -100,7 +104,7 @@ The four alternative entry points passed startup validation on the Steam build t
 
 Builds use fixed export lists in `src/version.def` and `src/proxies/*.def`. `scripts/generate-proxies.cjs` generates five sets of configurations and forwarding stubs without reading the build machine's System32 directory. Named exports are forwarded by name where possible; NONAME exports use ordinals. System functions are resolved on demand, so missing optional interfaces that are never used do not prevent startup. Calling an unavailable interface on an unknown system fails fast. These lists come from the exports observed on the locally tested system and do not guarantee undocumented ordinal ABIs across all historical Windows versions. Only proxies loaded statically during startup install the executable entry hook; proxies loaded through LoadLibrary at runtime only forward functions.
 
-`build.ps1 -Test` checks static loading, entry point restoration, representative API forwarding, concurrent calls, and export counts for all five proxies, plus duplicate-entry and late-loading safeguards. Existing version proxy tests for multiple layouts, ABI behavior, and game signatures remain in place. `package.ps1` defaults to the version in the repository's `VERSION` file (currently `1.0.7`); pass `-Version` to override. It checks all five DLLs, both platforms' default entry points, the ZIP allowlist, and extracted file hashes. `build.ps1` reads the same file and generates `build/loader-version.hpp` (`PBZ_LOADER_VERSION`), which supplies the first line of the native status log and the package version, so a release only needs `VERSION` updated.
+`build.ps1 -Test` checks static loading, entry point restoration, representative API forwarding, concurrent calls, and export counts for all five proxies, plus duplicate-entry and late-loading safeguards. Existing version proxy tests for multiple layouts, ABI behavior, and game signatures remain in place. `package.ps1` defaults to the version in the repository's `VERSION` file (currently `1.0.8`); pass `-Version` to override. It checks all five DLLs, both platforms' default entry points, the ZIP allowlist, and extracted file hashes. `build.ps1` reads the same file and generates `build/loader-version.hpp` (`PBZ_LOADER_VERSION`), which supplies the first line of the native status log and the package version, so a release only needs `VERSION` updated.
 
 ## 0.3.0-preview: Platform-independent bootstrap
 

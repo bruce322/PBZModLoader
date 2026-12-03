@@ -26,6 +26,10 @@ PBZModLoader 是《影之刃零》（Phantom Blade Zero）的 MOD 加载器，�
 
 本仓库包含加载器源码、运行文件模板、SDK 和开发工具。玩家请从上方发布页面获取安装包；本地构建的玩家运行包位于 `releases/`，游戏安装目录只需保留运行文件。
 
+## 1.0.8：异常 PE 镜像回退
+
+游戏 EXE 的 `SizeOfImage` 或节表异常时，加载器不再直接拒绝启动，而是用 `VirtualQuery` 按 `AllocationBase` 推导实际映射范围，并从实际内存页建立零拷贝视图；入口挂钩前也用 `VirtualQuery` 校验入口可执行性，不再依赖 `SizeOfImage`。回退原因写入 `loader.log`（`image scan fallback: ...`）。无效 PE 签名/架构仍 fail closed；正常镜像仍记录 `SizeOfImage + VirtualQuery`，不回退。
+
 ## 1.0.7：热重载修复与诊断完善
 
 修复 `[Loader] HotReload=1` 无法生效的问题（配置值解析只接受 0，导致 Alt+F5 热重载始终被关闭）；`LogMode` 填写非法值时会在日志中提示并回退到 `full`；热重载失败 MOD 的阻塞状态改为按 MOD ID 大小写不敏感匹配；重载后的状态行立即重新计算就绪状态，不再短暂沿用旧结果。
@@ -111,7 +115,7 @@ DLL 复制到实际 EXE 旁；不要解压默认 `version.dll` 覆盖其他 MOD�
 
 `build.ps1 -Test` 验证五种代理的静态加载、入口恢复、代表性 API 转发、并发调用、导出数量，
 以及重复入口与晚加载保护；原有 version 多布局、ABI 和游戏特征测试继续保留。
-`package.ps1` 默认读取仓库根目录的 `VERSION` 作为发布版本（当前 `1.0.7`），也可用 `-Version` 覆盖；它检查全部五种 DLL、两个平台的默认入口、ZIP 白名单及解压哈希。`build.ps1` 同样从 `VERSION` 读取版本并生成 `build/loader-version.hpp`（`PBZ_LOADER_VERSION`），原生状态日志首行与发布包版本都取自该宏，发版只需改 `VERSION` 一处。
+`package.ps1` 默认读取仓库根目录的 `VERSION` 作为发布版本（当前 `1.0.8`），也可用 `-Version` 覆盖；它检查全部五种 DLL、两个平台的默认入口、ZIP 白名单及解压哈希。`build.ps1` 同样从 `VERSION` 读取版本并生成 `build/loader-version.hpp`（`PBZ_LOADER_VERSION`），原生状态日志首行与发布包版本都取自该宏，发版只需改 `VERSION` 一处。
 
 ## 0.3.0-preview：平台无关引导
 

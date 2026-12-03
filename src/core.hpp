@@ -272,32 +272,125 @@ extern "C" inline void pbzCaptureLog(const void* object,U64 ring,int captureAll)
     if(length) std::memcpy(record+16,text->data,bytes);
     reinterpret_cast<std::atomic<U64>*>(record)->store(old+1,std::memory_order_release);
 }
-// Return a non-owning view of an image already mapped into this process. The
-// previous implementation allocated and copied SizeOfImage bytes at startup;
-// this version only records readable section ranges and reads headers.
+// Translate live page protection to the IMAGE_SCN_* bits used by the PE
+// reader, so VirtualQuery-only scans use the same predicates as file tests.
+DWORD imageFlags(const MEMORY_BASIC_INFORMATION& region) {
+    if(region.State!=MEM_COMMIT || (region.Protect&PAGE_GUARD)) return 0;
+    switch(region.Protect&0xff) {
+        case PAGE_READONLY: return IMAGE_SCN_MEM_READ;
+        case PAGE_READWRITE: case PAGE_WRITECOPY: return IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_WRITE;
+        case PAGE_EXECUTE_READ: return IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_EXECUTE;
+        case PAGE_EXECUTE_READWRITE: case PAGE_EXECUTE_WRITECOPY:
+            return IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_EXECUTE|IMAGE_SCN_MEM_WRITE;
+        default: return 0;
+    }
+}
+constexpr size_t MaxImageBytes=1024ULL*1024*1024;
+// A successful query outside the allocation returns an empty range. A failed
+// query must never be mistaken for the end of the module.
+bool imageRegionAt(U64 base,size_t offset,ImageSection& part) noexcept {
+    if(!base || offset>MaxImageBytes || base>UINT64_MAX-offset) return false;
+    U64 address=base+offset;
+    MEMORY_BASIC_INFORMATION region{};
+    if(VirtualQuery((void*)(UINT_PTR)address,&region,sizeof(region))!=sizeof(region)) return false;
+    part={offset,0,0};
+    if(region.State==MEM_FREE || (U64)(UINT_PTR)region.AllocationBase!=base) return true;
+    U64 begin=(U64)(UINT_PTR)region.BaseAddress;
+    if(begin>address || address-begin>=region.RegionSize) return false;
+    part.size=region.RegionSize-size_t(address-begin);
+    part.flags=imageFlags(region);
+    return true;
+}
+// Checked under the loader lock, before SizeOfImage can be trusted.
+bool validImageEntry(U64 base,size_t rva,size_t length) noexcept {
+    ImageSection part{};
+    return rva && rva<=MaxImageBytes && length<=MaxImageBytes-rva &&
+        imageRegionAt(base,rva,part) && (part.flags&IMAGE_SCN_MEM_EXECUTE) && length<=part.size;
+}
+ImageSection queryImageRegion(U64 base,size_t offset) {
+    ImageSection part{};
+    if(!imageRegionAt(base,offset,part)) throw std::runtime_error("Cannot query image region");
+    return part;
+}
+struct ImageSizeInfo {
+    DWORD declared,alignment;
+    size_t headerEnd;
+};
+const char* imageSizeIssue(U64 base,const ImageSizeInfo& size) {
+    const size_t declared=size.declared;
+    if(!declared) return "zero";
+    if(declared<size.headerEnd) return "smaller than PE headers";
+    if(declared>MaxImageBytes) return "exceeds 1 GiB limit";
+    if(size.alignment && declared%size.alignment) return "not aligned to SectionAlignment";
+    if(!queryImageRegion(base,declared-1).size) return "extends beyond module allocation";
+    // Allocation ends on a page boundary, even for a partial final page.
+    SYSTEM_INFO info{}; GetSystemInfo(&info);
+    size_t nextPage=((declared-1)/info.dwPageSize+1)*info.dwPageSize;
+    if(queryImageRegion(base,nextPage).size) return "ends before module allocation";
+    return nullptr;
+}
+size_t imageAllocationSize(U64 base) {
+    size_t extent=0;
+    for(;;) {
+        auto part=queryImageRegion(base,extent);
+        if(!part.size) break;
+        if(part.size>MaxImageBytes-extent) throw std::runtime_error("Module allocation exceeds 1 GiB limit");
+        extent+=part.size;
+    }
+    if(!extent) throw std::runtime_error("Missing module allocation");
+    return extent;
+}
+ImageSizeInfo readImageSize(U64 base) {
+    auto header=[&](size_t offset,void* dest,size_t length) {
+        while(length) {
+            auto part=queryImageRegion(base,offset);
+            if(!(part.flags&IMAGE_SCN_MEM_READ)) throw std::runtime_error("Unreadable PE header");
+            size_t count=std::min(length,part.size);
+            std::memcpy(dest,(const void*)(UINT_PTR)(base+offset),count);
+            dest=(unsigned char*)dest+count;
+            offset+=count; length-=count;
+        }
+    };
+    IMAGE_DOS_HEADER dos{}; header(0,&dos,sizeof(dos));
+    if(dos.e_magic!=IMAGE_DOS_SIGNATURE || dos.e_lfanew<=0 || dos.e_lfanew>0x100000) throw std::runtime_error("Invalid PE DOS header");
+    IMAGE_NT_HEADERS64 nt{}; header(dos.e_lfanew,&nt,sizeof(nt));
+    if(nt.Signature!=IMAGE_NT_SIGNATURE || nt.FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
+       nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.FileHeader.SizeOfOptionalHeader!=sizeof(IMAGE_OPTIONAL_HEADER64))
+        throw std::runtime_error("Unsupported PE image");
+    return {nt.OptionalHeader.SizeOfImage,nt.OptionalHeader.SectionAlignment,dos.e_lfanew+sizeof(nt)};
+}
+// Non-owning view of an image already mapped into this process. Sections are
+// derived from live VirtualQuery ranges instead of the PE section table: a
+// game update with a malformed SizeOfImage/section table cannot block the
+// loader. Header errors still fail closed; only the image bound is recovered.
+// The scan never copies image bytes.
 ImageView snapshotImage(HANDLE p,U64 base) {
     if(p!=GetCurrentProcess()) throw std::runtime_error("Mapped image view requires current process");
-    IMAGE_DOS_HEADER dos{}; read(p,base,&dos,sizeof(dos));
-    if(dos.e_magic!=IMAGE_DOS_SIGNATURE || dos.e_lfanew<=0 || dos.e_lfanew>0x100000) throw std::runtime_error("Invalid PE DOS header");
-    IMAGE_NT_HEADERS64 nt{}; read(p,base+dos.e_lfanew,&nt,sizeof(nt));
-    if(nt.Signature!=IMAGE_NT_SIGNATURE || nt.FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
-       nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.FileHeader.SizeOfOptionalHeader!=sizeof(IMAGE_OPTIONAL_HEADER64) ||
-       !nt.FileHeader.NumberOfSections || nt.FileHeader.NumberOfSections>96 ||
-       !nt.OptionalHeader.SizeOfImage || nt.OptionalHeader.SizeOfImage>1024*1024*1024)
-        throw std::runtime_error("Unsupported PE image");
-    const U64 imageSize=nt.OptionalHeader.SizeOfImage;
-    ImageView image{(const unsigned char*)base,base,{}};
-    U64 table=dos.e_lfanew+24+nt.FileHeader.SizeOfOptionalHeader;
-    if(table+nt.FileHeader.NumberOfSections*sizeof(IMAGE_SECTION_HEADER)>nt.OptionalHeader.SizeOfHeaders) throw std::runtime_error("Invalid PE section table");
-    for(unsigned i=0;i<nt.FileHeader.NumberOfSections;++i) {
-        IMAGE_SECTION_HEADER s{}; read(p,base+table+i*sizeof(s),&s,sizeof(s));
-        size_t size=s.Misc.VirtualSize;
-        if(s.VirtualAddress>imageSize || size>imageSize-s.VirtualAddress) throw std::runtime_error("PE section exceeds image");
-        if(!size || !(s.Characteristics&IMAGE_SCN_MEM_READ) || (s.Characteristics&IMAGE_SCN_MEM_DISCARDABLE)) continue;
-        for(auto other:image.sections) if(s.VirtualAddress<other.begin+other.size && other.begin<s.VirtualAddress+size) throw std::runtime_error("Overlapping PE sections");
-        if(!mappedReadable(base+s.VirtualAddress,size)) throw std::runtime_error("PE section is not readable");
-        image.sections.push_back({s.VirtualAddress,size,s.Characteristics});
+    const auto info=readImageSize(base);
+    const char* issue=imageSizeIssue(base,info);
+    size_t size=info.declared;
+    if(issue) {
+        log(std::string("image scan fallback: VirtualQuery-only; SizeOfImage=")+std::to_string(size)+"; reason="+issue);
+        size=imageAllocationSize(base);
     }
+    ImageView image{(const unsigned char*)base,base,{}};
+    for(size_t at=0;at<size;) {
+        auto part=queryImageRegion(base,at);
+        if(!part.size) throw std::runtime_error("Image allocation changed during snapshot");
+        if(part.size>size-at) part.size=size-at;
+        at+=part.size;
+        if(!part.flags) continue;
+        if(!image.sections.empty()) {
+            auto& last=image.sections.back();
+            if(last.begin+last.size==part.begin && last.flags==part.flags) {
+                last.size+=part.size;
+                continue;
+            }
+        }
+        image.sections.push_back(part);
+    }
+    log(std::string("image snapshot: ")+(issue?"VirtualQuery-only":"SizeOfImage + VirtualQuery")+
+        "; bytes="+std::to_string(size)+"; readable ranges="+std::to_string(image.sections.size()));
     return image;
 }
 U64 allocateNear(HANDLE p,U64 callAddress) {
